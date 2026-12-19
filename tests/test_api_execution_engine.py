@@ -93,6 +93,47 @@ class TestApiExecutionEngine(unittest.TestCase):
         self.assertEqual(args.dataproc_version, "2.1.115-debian11")
         self.assertEqual(args.network, "projects/test-project/global/networks/default")
 
+    def _infer_args(self, **overrides):
+        args = MagicMock()
+        args.project_id = "test-project"
+        args.base_image_uri = None
+        args.base_image_family = None
+        args.dataproc_version = None
+        args.oauth = None
+        args.network = None
+        args.subnetwork = None
+        args.zone = "us-central1-a"
+        args.shutdown_instance_timer_sec = 300
+        for k, v in overrides.items():
+            setattr(args, k, v)
+        return args
+
+    def test_infer_args_version_skips_unlabelled_images(self):
+        unlabelled = MagicMock(labels=None, creation_timestamp="2026-01-01")
+        unlabelled.name = "dataproc-2-1-deb11-unlabelled"
+        labelled = MagicMock(
+            labels={"goog-dataproc-version": "2-1-115-debian11"},
+            creation_timestamp="2026-01-02",
+        )
+        labelled.name = "dataproc-2-1-deb11-20260611"
+        self.engine.images_client.list.return_value = [unlabelled, labelled]
+
+        args = self._infer_args(dataproc_version="2.1.115-debian11")
+        self.engine.infer_args(args)
+
+        self.assertEqual(
+            args.dataproc_base_image,
+            "projects/cloud-dataproc/global/images/dataproc-2-1-deb11-20260611",
+        )
+
+    def test_infer_args_family_with_unlabelled_image(self):
+        self.engine.images_client.get_from_family.return_value = MagicMock(labels=None)
+        args = self._infer_args(
+            base_image_family="projects/p/global/images/family/my-family"
+        )
+        self.engine.infer_args(args)
+        self.assertEqual(args.dataproc_version, "")
+
     def test_perform_sanity_checks_not_found(self):
         from google.api_core.exceptions import NotFound
 

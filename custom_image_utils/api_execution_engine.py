@@ -211,7 +211,9 @@ class ApiExecutionEngine(ExecutionEngine):
             # Sort by parsed version descending, then by creationTimestamp descending (Point 13)
             images.sort(
                 key=lambda x: (
-                    _parse_dataproc_version(x.labels.get("goog-dataproc-version", "")),
+                    _parse_dataproc_version(
+                        (x.labels or {}).get("goog-dataproc-version", "")
+                    ),
                     x.creation_timestamp or "",
                 ),
                 reverse=True,
@@ -227,7 +229,7 @@ class ApiExecutionEngine(ExecutionEngine):
                     continue
                 if not img.name.startswith(expected_prefix):
                     continue
-                ver = img.labels.get("goog-dataproc-version")
+                ver = (img.labels or {}).get("goog-dataproc-version")
                 if not ver:
                     continue
                 if label_regex and not label_regex.match(ver):
@@ -267,7 +269,7 @@ class ApiExecutionEngine(ExecutionEngine):
             img = self.images_client.get_from_family(
                 project=project, family=family_name, retry=_DEFAULT_RETRY
             )
-            args.dataproc_version = img.labels.get("goog-dataproc-version", "")
+            args.dataproc_version = (img.labels or {}).get("goog-dataproc-version", "")
         else:
             raise RuntimeError(
                 "Neither --dataproc-version nor --base-image-uri nor"

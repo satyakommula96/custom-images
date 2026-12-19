@@ -2,4 +2,3 @@
 google-cloud-compute
 google-cloud-storage
 google-auth
-ruff
