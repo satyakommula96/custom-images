@@ -274,6 +274,14 @@ def parse_args(args):
       Defaults to 'cli' (gcloud / gsutil command line tools).
       Use 'api' to use native Google Cloud client libraries.
       """)
+  parser.add_argument(
+      "--build-timeout-sec",
+      type=int,
+      required=False,
+      default=None,
+      help="""(Optional) Only with --execution-engine=api: the maximum time in
+      seconds to wait for the customization VM to finish. If not specified, the
+      build waits until the VM shuts down, as with the 'cli' engine.""")
 
   parsed_args = parser.parse_args(args)
 

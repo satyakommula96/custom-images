@@ -239,36 +239,37 @@ main "$@" 2>&1 | tee /tmp/custom-image-my-image-20190611-160823/logs/workflow.lo
 
 
 class TestShellScriptGenerator(unittest.TestCase):
-    def test_generate_shell_script(self):
-        args = {
-            "run_id": "custom-image-my-image-20190611-160823",
-            "family": "debian9",
-            "image_name": "my-image",
-            "customization_script": "/tmp/my-script.sh",
-            "metadata": "key1=value1,key2=value2",
-            "extra_sources": {"ext'ra_src.txt": "/path/to/extra.txt"},
-            "machine_type": "n1-standard-2",
-            "disk_size": 40,
-            "accelerator": "type=nvidia-tesla-v100,count=2",
-            "gcs_bucket": "gs://my-bucket",
-            "network": "my-network",
-            "subnetwork": "my-subnet",
-            "no_external_ip": True,
-            "zone": "us-west1-a",
-            "dataproc_base_image": "projects/cloud-dataproc/global/images/dataproc-1-4-deb9-20190510-000000-rc01",
-            "service_account": "my-service-account",
-            "oauth": "",
-            "project_id": "my-project",
-            "storage_location": "us-east1",
-            "shutdown_timer_in_sec": 500,
-            "base_image_family": "projects/my-dataproc-project/global/images/family/debian-10",
-            "trusted_cert": "",
-        }
+  def test_generate_shell_script(self):
+    args = {
+        'run_id': 'custom-image-my-image-20190611-160823',
+        'family': 'debian9',
+        'image_name': 'my-image',
+        'customization_script': '/tmp/my-script.sh',
+        'metadata': 'key1=value1,key2=value2',
+        'extra_sources': {"ext'ra_src.txt": "/path/to/extra.txt"},
+        'machine_type': 'n1-standard-2',
+        'disk_size': 40,
+        'accelerator': 'type=nvidia-tesla-v100,count=2',
+        'gcs_bucket': 'gs://my-bucket',
+        'network': 'my-network',
+        'subnetwork': 'my-subnet',
+        'no_external_ip': True,
+        'zone': 'us-west1-a',
+        'dataproc_base_image':
+          'projects/cloud-dataproc/global/images/dataproc-1-4-deb9-20190510-000000-rc01',
+        'service_account': 'my-service-account',
+        'oauth': '',
+        'project_id': 'my-project',
+        'storage_location': 'us-east1',
+        'shutdown_timer_in_sec': 500,
+        'base_image_family': 'projects/my-dataproc-project/global/images/family/debian-10',
+        'trusted_cert': '',
+    }
 
-        script = shell_script_generator.Generator().generate(args)
+    script = shell_script_generator.Generator().generate(args)
 
-        self.assertEqual(script.strip(), _expected_script.strip())
+    self.assertEqual(script.strip(), _expected_script.strip())
 
 
-if __name__ == "__main__":
-    unittest.main()
+if __name__ == '__main__':
+  unittest.main()

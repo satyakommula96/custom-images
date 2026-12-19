@@ -212,6 +212,8 @@ class TestArgsParser(unittest.TestCase):
       kwargs["execution_engine"] = "cli"
     if "universe_domain" not in kwargs:
       kwargs["universe_domain"] = "googleapis.com"
+    if "build_timeout_sec" not in kwargs:
+      kwargs["build_timeout_sec"] = None
     return argparse.Namespace(**kwargs)
 
 if __name__ == '__main__':

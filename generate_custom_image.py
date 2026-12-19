@@ -54,7 +54,8 @@ def get_execution_engine(args):
 
       credentials, _ = google.auth.load_credentials_from_file(args.oauth)
 
-    return ApiExecutionEngine(credentials=credentials)
+    return ApiExecutionEngine(
+        credentials=credentials, universe_domain=args.universe_domain)
   else:
     from custom_image_utils.cli_execution_engine import CliExecutionEngine
 

@@ -13,13 +13,17 @@
 # limitations under the License.
 """API-based execution engine implementation using Google Cloud Python client libraries."""
 
+import base64
 import datetime
 from dataclasses import dataclass
+import hashlib
 import logging
 import os
 import re
+import subprocess
 import sys
 import time
+import urllib.request
 
 import google.auth
 from google.api_core.exceptions import (
@@ -29,28 +33,26 @@ from google.api_core.exceptions import (
     Conflict,
     DeadlineExceeded,
 )
-from google.api_core.retry import Retry
 from google.cloud import compute_v1
 from google.cloud import storage
 
+from custom_image_utils import shell_script_generator
 from custom_image_utils.execution_engine import ExecutionEngine
-from custom_image_utils.compute_operation_helper import ComputeOperationHelper
-
-
-def _is_transient(e):
-    from google.api_core.exceptions import BadRequest
-
-    if isinstance(e, (NotFound, PermissionDenied, Conflict, BadRequest)):
-        return False
-    return isinstance(e, (GoogleAPIError, DeadlineExceeded))
-
-
-_DEFAULT_RETRY = Retry(
-    initial=1.0,
-    maximum=10.0,
-    multiplier=2.0,
-    predicate=_is_transient,
+from custom_image_utils.compute_operation_helper import (
+    DEFAULT_RETRY as _DEFAULT_RETRY,
+    ComputeOperationHelper,
+    is_transient_error as _is_transient,
 )
+
+_DEFAULT_UNIVERSE_DOMAIN = "googleapis.com"
+
+# The Microsoft Corporation UEFI CA 2011, trusted alongside --trusted-cert so
+# that the stock shim/bootloader keeps booting under secure boot.
+_MS_UEFI_CA = "tls/MicCorUEFCA2011_2011-06-27.crt"
+_MS_UEFI_CA_URL = "https://go.microsoft.com/fwlink/p/?linkid=321194"
+
+# Creates or fetches the module-signing key pair and prints the secret names.
+_CREATE_KEY_PAIR_SCRIPT = "examples/secure-boot/create-key-pair.sh"
 
 
 def _parse_dataproc_version(version_str):
@@ -74,6 +76,7 @@ def _parse_dataproc_version(version_str):
 class BuildState:
     """State of the VM and disk provisioning/creation workflow."""
 
+    install_image_created: bool = False
     disk_created: bool = False
     vm_created: bool = False
     build_succeeded: bool = False
@@ -109,13 +112,28 @@ def _has_build_signal(contents: str, signal: str) -> bool:
 class ApiExecutionEngine(ExecutionEngine):
     """Execution engine that uses Google Cloud Python client libraries."""
 
-    def __init__(self, credentials=None):
+    def __init__(self, credentials=None, universe_domain=None):
         self.credentials = credentials
-        self.compute_helper = ComputeOperationHelper(credentials=credentials)
-        self.images_client = compute_v1.ImagesClient(credentials=credentials)
-        self.disks_client = compute_v1.DisksClient(credentials=credentials)
-        self.instances_client = compute_v1.InstancesClient(credentials=credentials)
-        self.storage_client = storage.Client(credentials=credentials)
+        # Route every client to the requested universe; gcloud does the same
+        # through its configured universe_domain property.
+        client_options = None
+        if universe_domain and universe_domain != _DEFAULT_UNIVERSE_DOMAIN:
+            client_options = {"universe_domain": universe_domain}
+        self.compute_helper = ComputeOperationHelper(
+            credentials=credentials, client_options=client_options
+        )
+        self.images_client = compute_v1.ImagesClient(
+            credentials=credentials, client_options=client_options
+        )
+        self.disks_client = compute_v1.DisksClient(
+            credentials=credentials, client_options=client_options
+        )
+        self.instances_client = compute_v1.InstancesClient(
+            credentials=credentials, client_options=client_options
+        )
+        self.storage_client = storage.Client(
+            credentials=credentials, client_options=client_options
+        )
 
     def _get_default_project(self):
         """Gets default project ID from authenticated credentials."""
@@ -454,24 +472,36 @@ class ApiExecutionEngine(ExecutionEngine):
         region = "-".join(args.zone.split("-")[:-1])
 
         # Generate unique intermediate disk and VM instance names using SHA-256 hash of run_id
-        import hashlib
-
         unique_suffix = hashlib.sha256(args.run_id.encode("utf-8")).hexdigest()[:6]
         max_prefix_len = 63 - len(f"-install-{unique_suffix}")
         prefix = args.image_name[:max_prefix_len].rstrip("-")
         disk_name = f"{prefix}-install-{unique_suffix}"
         instance_name = f"{prefix}-install-{unique_suffix}"
+        install_image_name = f"{prefix}-install-{unique_suffix}"
 
         state = BuildState()
 
+        # Resolve the module-signing secrets before creating any resource, so
+        # a misconfigured key pair fails fast; this also writes tls/db.der.
+        args.signing_secrets = (
+            self._load_signing_secrets() if getattr(args, "trusted_cert", "") else {}
+        )
+
         try:
-            # Create Compute Disk from base image
-            self._create_disk(args, disk_name)
-            state.disk_created = True
+            # Add --trusted-cert (and the MS UEFI CA) to the signature database
+            # through an intermediate image when the base image lacks them.
+            source_image = self._prepare_source_image(args, install_image_name, state)
+
+            # Create Compute Disk from the base (or intermediate) image
+            self._create_disk(args, disk_name, source_image, state)
+
+            # The disk holds its own copy of the image, so the intermediate
+            # image is no longer needed.
+            if state.install_image_created:
+                self._delete_install_image(args, install_image_name, state)
 
             # Create VM Instance
-            self._create_vm(args, instance_name, disk_name, region)
-            state.vm_created = True
+            self._create_vm(args, instance_name, disk_name, region, state)
 
             # Monitor Serial Logs
             self._monitor_build(args, instance_name, local_log_file, state)
@@ -521,31 +551,190 @@ class ApiExecutionEngine(ExecutionEngine):
                 args.project_id, args.zone, op.name
             )
             state.vm_created = False
+            # The boot disk was auto-deleted with the VM.
+            state.disk_created = False
 
         finally:
-            self._cleanup(args, instance_name, disk_name, state)
+            self._cleanup(args, instance_name, disk_name, install_image_name, state)
             self._upload_logs(args, bucket)
 
-    def _create_disk(self, args, disk_name):
+    def _get_base_image(self, args):
+        """Fetches the base image resource, resolving image families."""
+        path = args.dataproc_base_image
+        m = re.match(r"^projects/([^/]+)/global/images/family/([^/]+)$", path)
+        if m:
+            return self.images_client.get_from_family(
+                project=m.group(1), family=m.group(2), retry=_DEFAULT_RETRY
+            )
+        m = re.match(r"^projects/([^/]+)/global/images/([^/]+)$", path)
+        if not m:
+            raise RuntimeError(f"Unrecognized base image path: {path}")
+        return self.images_client.get(
+            project=m.group(1), image=m.group(2), retry=_DEFAULT_RETRY
+        )
+
+    def _load_signing_secrets(self):
+        """Runs create-key-pair.sh, as the CLI engine does, for the secret names.
+
+        The script creates (or fetches) the module-signing key pair and
+        writes the trusted certificate to tls/db.der.
+        """
+        script_path = _CREATE_KEY_PAIR_SCRIPT
+        if not os.path.exists(script_path):
+            # Fall back to the copy next to this package.
+            script_path = os.path.abspath(
+                os.path.join(os.path.dirname(__file__), "..", _CREATE_KEY_PAIR_SCRIPT)
+            )
+        try:
+            output = subprocess.check_output(["bash", script_path], text=True)
+        except (OSError, subprocess.SubprocessError) as e:
+            raise RuntimeError(
+                f"Failed to source signing secret names from {script_path}: {e}. "
+                "Pass --trusted-cert='' to build without secure boot signing."
+            ) from e
+        secrets = {}
+        for line in output.splitlines():
+            if "=" in line:
+                key, value = line.split("=", 1)
+                secrets[key] = value.strip().strip("'")
+        missing = [
+            k
+            for k in (
+                "public_secret_name",
+                "private_secret_name",
+                "secret_project",
+                "secret_version",
+            )
+            if not secrets.get(k)
+        ]
+        if missing:
+            raise RuntimeError(f"{script_path} did not report: {', '.join(missing)}")
+        return secrets
+
+    @staticmethod
+    def _decode_cert(content):
+        """Decodes a FileContentBuffer's base64 (std or url-safe) content."""
+        return base64.urlsafe_b64decode(content + "=" * (-len(content) % 4))
+
+    @staticmethod
+    def _read_default_certs(trusted_cert):
+        """Returns the DER bytes of --trusted-cert and the MS UEFI CA."""
+        if not os.path.isfile(_MS_UEFI_CA):
+            _LOG.info("Downloading Microsoft UEFI CA certificate...")
+            os.makedirs(os.path.dirname(_MS_UEFI_CA), exist_ok=True)
+            urllib.request.urlretrieve(_MS_UEFI_CA_URL, _MS_UEFI_CA)
+        certs = []
+        for path in (trusted_cert, _MS_UEFI_CA):
+            with open(path, "rb") as f:
+                certs.append(f.read())
+        return certs
+
+    def _prepare_source_image(self, args, install_image_name, state):
+        """Returns the image to build the boot disk from.
+
+        Mirrors the CLI engine: when --trusted-cert is set and the base image
+        does not already trust it and the MS UEFI CA, create an intermediate
+        image whose signature database (db) holds the missing certificates
+        plus those of the base image.
+        """
+        trusted_cert = getattr(args, "trusted_cert", "")
+        if not trusted_cert or not os.path.isfile(trusted_cert):
+            return args.dataproc_base_image
+
+        base_image = self._get_base_image(args)
+        src_certs = [
+            self._decode_cert(db.content)
+            for db in base_image.shielded_instance_initial_state.dbs
+        ]
+        _LOG.info("%d db certificates attached to source image", len(src_certs))
+
+        default_certs = self._read_default_certs(trusted_cert)
+        if not src_certs:
+            cert_list = default_certs
+        else:
+            missing = [c for c in default_certs if c not in src_certs]
+            cert_list = missing + src_certs if missing else []
+
+        if not cert_list:
+            _LOG.info("All certificates already in source image's db list.")
+            return args.dataproc_base_image
+
+        _LOG.info(
+            "Creating intermediate image %s with %d db certificates...",
+            install_image_name,
+            len(cert_list),
+        )
+        image_resource = compute_v1.Image(
+            name=install_image_name,
+            source_image=args.dataproc_base_image,
+            shielded_instance_initial_state=compute_v1.InitialStateConfig(
+                dbs=[
+                    compute_v1.FileContentBuffer(
+                        content=base64.b64encode(c).decode("ascii"),
+                        file_type="X509",
+                    )
+                    for c in cert_list
+                ]
+            ),
+            guest_os_features=[compute_v1.GuestOsFeature(type_="UEFI_COMPATIBLE")],
+        )
+        if args.storage_location:
+            image_resource.storage_locations = [args.storage_location]
+        try:
+            # Inserts are not retried: a retry after a server-side success
+            # would fail with Conflict and orphan the resource.
+            op = self.images_client.insert(
+                project=args.project_id, image_resource=image_resource
+            )
+            state.install_image_created = True
+            self.compute_helper.wait_for_global_operation(args.project_id, op.name)
+        except GoogleAPIError as e:
+            raise RuntimeError(
+                f"Error creating intermediate image {install_image_name}: {e}"
+            ) from e
+        return f"projects/{args.project_id}/global/images/{install_image_name}"
+
+    def _delete_install_image(self, args, install_image_name, state):
+        """Deletes the intermediate signature-database image."""
+        try:
+            _LOG.info("Deleting intermediate image %s...", install_image_name)
+            op = self.images_client.delete(
+                project=args.project_id,
+                image=install_image_name,
+                retry=_DEFAULT_RETRY,
+            )
+            self.compute_helper.wait_for_global_operation(args.project_id, op.name)
+            state.install_image_created = False
+        except NotFound:
+            state.install_image_created = False
+        except GoogleAPIError as e:
+            _LOG.warning(
+                "Failed to delete intermediate image %s: %s", install_image_name, e
+            )
+
+    def _create_disk(self, args, disk_name, source_image, state):
         """Creates boot disk from Dataproc base image."""
         _LOG.info(
-            "Creating boot disk %s from base image %s...",
+            "Creating boot disk %s from image %s...",
             disk_name,
-            args.dataproc_base_image,
+            source_image,
         )
         disk_body = compute_v1.Disk(
             name=disk_name,
-            source_image=args.dataproc_base_image,
+            source_image=source_image,
             type_=f"zones/{args.zone}/diskTypes/pd-ssd",
             size_gb=args.disk_size,
         )
         try:
+            # Not retried: see _prepare_source_image.
             op = self.disks_client.insert(
                 project=args.project_id,
                 zone=args.zone,
                 disk_resource=disk_body,
-                retry=_DEFAULT_RETRY,
             )
+            # Record the disk as soon as the insert is accepted so cleanup
+            # covers it even if waiting for the operation fails.
+            state.disk_created = True
             self.compute_helper.wait_for_zone_operation(
                 args.project_id, args.zone, op.name
             )
@@ -564,7 +753,7 @@ class ApiExecutionEngine(ExecutionEngine):
         ) as e:
             raise RuntimeError(f"Error creating boot disk {disk_name}: {e}")
 
-    def _create_vm(self, args, instance_name, disk_name, region):
+    def _create_vm(self, args, instance_name, disk_name, region, state):
         """Creates the VM instance that runs customization scripts."""
         _LOG.info(
             "Creating VM instance %s to run customization script...", instance_name
@@ -579,12 +768,36 @@ class ApiExecutionEngine(ExecutionEngine):
             compute_v1.Items(key="universe-domain", value=args.universe_domain),
             compute_v1.Items(key="dataproc-region", value=region),
         ]
+        if getattr(args, "optional_components", None):
+            # run.sh reads the in-image component names, '.'-separated.
+            image_components = (
+                shell_script_generator.Generator()._get_optional_to_image_components(
+                    args.optional_components.split(",")
+                )
+            )
+            metadata_items.append(
+                compute_v1.Items(
+                    key="optional-components", value=".".join(image_components)
+                )
+            )
         if args.dataproc_version:
             metadata_items.append(
                 compute_v1.Items(
                     key="dataproc_dataproc_version", value=args.dataproc_version
                 )
             )
+        trusted_cert = getattr(args, "trusted_cert", "")
+        if trusted_cert:
+            # Secret names used by the customization script to sign kernel
+            # modules (e.g. GPU drivers) for secure boot.
+            secrets = args.signing_secrets
+            for key in (
+                "public_secret_name",
+                "private_secret_name",
+                "secret_project",
+                "secret_version",
+            ):
+                metadata_items.append(compute_v1.Items(key=key, value=secrets[key]))
         # Process user customization metadata (Point 4)
         if args.metadata:
             # Match key=value where value can be double-quoted or unquoted
@@ -641,6 +854,16 @@ class ApiExecutionEngine(ExecutionEngine):
             ],
         )
 
+        # Dataproc 2.2+ images are built with secure boot on, as in the CLI
+        # engine, so the customization runs under the signed-module policy.
+        if trusted_cert and _parse_dataproc_version(args.dataproc_version)[:2] >= (
+            2,
+            2,
+        ):
+            instance_resource.shielded_instance_config = (
+                compute_v1.ShieldedInstanceConfig(enable_secure_boot=True)
+            )
+
         # Add Accelerator configurations
         if args.accelerator:
             # type=nvidia-tesla-v100,count=2
@@ -670,12 +893,13 @@ class ApiExecutionEngine(ExecutionEngine):
             )
 
         try:
+            # Not retried: see _prepare_source_image.
             op = self.instances_client.insert(
                 project=args.project_id,
                 zone=args.zone,
                 instance_resource=instance_resource,
-                retry=_DEFAULT_RETRY,
             )
+            state.vm_created = True
             self.compute_helper.wait_for_zone_operation(
                 args.project_id, args.zone, op.name
             )
@@ -701,15 +925,16 @@ class ApiExecutionEngine(ExecutionEngine):
 
         offset = 0
         start_time = time.time()
-        timeout_secs = 7200
-        if hasattr(args, "build_timeout_sec") and isinstance(
-            args.build_timeout_sec, (int, float)
-        ):
-            timeout_secs = args.build_timeout_sec
+        # Like the CLI engine, wait for the VM to stop unless the user asked
+        # for a cap; run.sh's shutdown timer bounds the build on the VM side.
+        timeout_secs = getattr(args, "build_timeout_sec", None)
+        if not isinstance(timeout_secs, (int, float)) or isinstance(timeout_secs, bool):
+            timeout_secs = None
         delay = 10
+        finished = False
 
         with open(local_log_file, "w") as log_f:
-            while time.time() - start_time < timeout_secs:
+            while timeout_secs is None or time.time() - start_time < timeout_secs:
                 try:
                     # Check VM instance state
                     inst = self.instances_client.get(
@@ -769,6 +994,7 @@ class ApiExecutionEngine(ExecutionEngine):
                             raise
 
                     if is_stopped or state.build_succeeded or state.build_failed:
+                        finished = True
                         break
 
                     time.sleep(delay)
@@ -779,8 +1005,21 @@ class ApiExecutionEngine(ExecutionEngine):
                     Conflict,
                     DeadlineExceeded,
                 ) as e:
+                    if not _is_transient(e):
+                        # The VM is gone or access was lost: fail now rather
+                        # than poll until the timeout.
+                        raise RuntimeError(
+                            f"Lost access to build VM {instance_name}: {e}"
+                        ) from e
                     _LOG.warning("Error reading serial output (will retry): %s", e)
                     time.sleep(delay)
+
+        if not finished:
+            _LOG.error(
+                "Build VM %s did not finish within --build-timeout-sec=%s.",
+                instance_name,
+                timeout_secs,
+            )
 
         # Check outcome status in log file
         if not state.build_succeeded:
@@ -803,10 +1042,10 @@ class ApiExecutionEngine(ExecutionEngine):
             image_resource.storage_locations = [args.storage_location]
 
         try:
+            # Not retried: see _prepare_source_image.
             op = self.images_client.insert(
                 project=args.project_id,
                 image_resource=image_resource,
-                retry=_DEFAULT_RETRY,
             )
             self.compute_helper.wait_for_global_operation(args.project_id, op.name)
             _LOG.info("Successfully created custom image %s.", args.image_name)
@@ -821,8 +1060,8 @@ class ApiExecutionEngine(ExecutionEngine):
                 f"Error creating final custom image {args.image_name}: {e}"
             )
 
-    def _cleanup(self, args, instance_name, disk_name, state):
-        """Deletes provisioned VM and disk on completion or failure."""
+    def _cleanup(self, args, instance_name, disk_name, install_image_name, state):
+        """Deletes provisioned VM, disk and intermediate image."""
         if state.vm_created:
             try:
                 _LOG.info("Cleaning up VM instance %s...", instance_name)
@@ -835,9 +1074,17 @@ class ApiExecutionEngine(ExecutionEngine):
                 self.compute_helper.wait_for_zone_operation(
                     args.project_id, args.zone, op.name
                 )
+                state.vm_created = False
+                # The boot disk is attached with auto_delete=True.
+                state.disk_created = False
+            except NotFound:
+                # The VM never came up; its disk may still need deleting.
+                state.vm_created = False
             except Exception as e:
                 _LOG.warning("Failed to delete VM instance %s: %s", instance_name, e)
 
+        # The disk normally auto-deletes with the VM; delete it directly when
+        # the VM was never created or its creation failed (NotFound is fine).
         if state.disk_created and not state.vm_created:
             try:
                 _LOG.info("Cleaning up boot disk %s...", disk_name)
@@ -854,6 +1101,9 @@ class ApiExecutionEngine(ExecutionEngine):
                 _LOG.info("Boot disk %s was already deleted (auto-delete).", disk_name)
             except Exception as e:
                 _LOG.warning("Failed to delete boot disk %s: %s", disk_name, e)
+
+        if state.install_image_created:
+            self._delete_install_image(args, install_image_name, state)
 
     def _upload_logs(self, args, bucket):
         """Syncs local logs to GCS."""

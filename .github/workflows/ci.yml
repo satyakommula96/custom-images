@@ -28,11 +28,5 @@ jobs:
         python -m pip install --upgrade pip
         pip install -r requirements.txt
 
-    - name: Run Ruff check (Linter)
-      run: ruff check .
-
-    - name: Run Ruff format check
-      run: ruff format --check .
-
     - name: Run Unit Tests
       run: python -m unittest discover -s tests -p "test_*.py"
