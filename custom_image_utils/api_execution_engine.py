@@ -818,6 +818,16 @@ class ApiExecutionEngine(ExecutionEngine):
             compute_v1.Items(key="startup-script-url", value=startup_script_url)
         )
 
+        # The Compute API rejects duplicate metadata keys with 400, while
+        # gcloud keeps the last value of a repeated --metadata key. Match
+        # gcloud: user --metadata overrides the defaults above (e.g.
+        # universe-domain), and startup-script-url is always ours.
+        deduped = {}
+        for item in metadata_items:
+            deduped.pop(item.key, None)
+            deduped[item.key] = item
+        metadata_items = list(deduped.values())
+
         # Build network interface
         network_interface = compute_v1.NetworkInterface()
         if args.subnetwork:

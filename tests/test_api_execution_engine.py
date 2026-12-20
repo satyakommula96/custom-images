@@ -404,6 +404,25 @@ class TestApiExecutionEngine(unittest.TestCase):
         md = {i.key: i.value for i in inst.metadata.items}
         self.assertEqual(md["optional-components"], "TRINO.DOCKER-CE.SOLR-SERVER")
 
+    def test_duplicate_metadata_keys_are_deduplicated(self):
+        # examples/secure-boot/pre-init.sh passes universe-domain in --metadata.
+        args = self._vm_args(
+            universe_domain="googleapis.com",
+            metadata="universe-domain=example-tpc.goog,dataproc-region=us-east1,"
+            "startup-script-url=gs://other/run.sh",
+        )
+        inst = self._inserted_instance(args)
+        keys = [i.key for i in inst.metadata.items]
+        self.assertEqual(len(keys), len(set(keys)))
+        md = {i.key: i.value for i in inst.metadata.items}
+        # User --metadata wins over the defaults, as with gcloud.
+        self.assertEqual(md["universe-domain"], "example-tpc.goog")
+        self.assertEqual(md["dataproc-region"], "us-east1")
+        # The engine's startup script cannot be replaced.
+        self.assertEqual(
+            md["startup-script-url"], "gs://test-bucket/run-id/sources/run.sh"
+        )
+
     def test_no_optional_components_metadata_when_unset(self):
         inst = self._inserted_instance(self._vm_args())
         keys = {i.key for i in inst.metadata.items}
